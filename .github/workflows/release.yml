@@ -1,15 +1,11 @@
-name: Release Signed Terraform Module
+name: Release Signed OpenTofu OCI Module
 
 on:
   push:
-    tags:
-      - "v*"
-  workflow_dispatch:
-    inputs:
-      version:
-        description: "Release tag/version (e.g. v0.1.0)"
-        required: true
-        default: "v0.1.0"
+    branches:
+      - "main"
+    paths-ignore:
+      - "**.md"
 
 permissions:
   contents: read
@@ -18,75 +14,85 @@ jobs:
   validate:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: hashicorp/setup-terraform@v3
-      - name: Validate Terraform module
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
+      - name: Validate OpenTofu module
         run: |
-          terraform init -backend=false
-          terraform validate
+          tofu init -backend=false
+          tofu validate
 
   release:
     needs: validate
     runs-on: ubuntu-latest
-    # Protected environment: requires human reviewer approval before OIDC token
-    # or environment secrets can be accessed.
     environment: release
     permissions:
       contents: write
+      packages: write
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
 
-      - uses: sigstore/cosign-installer@v3
+      - name: Calculate version from Conventional Commits
+        id: ver
+        uses: paulhatch/semantic-version@a8f8f59fd7f0625188492e945240f12d7ad2dca3 # v5.4.0
+        with:
+          major_pattern: "/(^BREAKING CHANGE:|^[a-z]+(\\([^)]+\\))?!:)/"
+          minor_pattern: "/^feat(\\([^)]+\\))?:/"
+          search_commit_body: "true"
 
-      - name: Package module and compute checksums
-        id: pkg
+      - uses: oras-project/setup-oras@22ce207df3b08e061f537244349aac6ae1d214f6 # v1
+        if: steps.ver.outputs.changed == 'true'
+
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+        if: steps.ver.outputs.changed == 'true'
+
+      - name: Log in to GHCR
+        if: steps.ver.outputs.changed == 'true'
         run: |
-          VERSION="${GITHUB_REF_NAME}"
-          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            VERSION="${{ github.event.inputs.version }}"
-          fi
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "${{ secrets.GITHUB_TOKEN }}" | oras login ghcr.io \
+            --username "${{ github.actor }}" --password-stdin
+          echo "${{ secrets.GITHUB_TOKEN }}" | cosign login ghcr.io \
+            --username "${{ github.actor }}" --password-stdin
 
-          ARCHIVE="sig-verify-terraform-${VERSION}.tar.gz"
-          echo "archive=${ARCHIVE}" >> "$GITHUB_OUTPUT"
+      - name: Package and push OpenTofu OCI module to GHCR
+        id: oci
+        if: steps.ver.outputs.changed == 'true'
+        run: |
+          VERSION="${{ steps.ver.outputs.version }}"
+          OCI_REF="ghcr.io/${GITHUB_REPOSITORY_OWNER}/modules/sig-verify-terraform"
+          echo "oci_ref=${OCI_REF}" >> "$GITHUB_OUTPUT"
 
           mkdir -p dist
-          tar --exclude='.git' --exclude='.github' --exclude='dist' -czf "dist/${ARCHIVE}" .
-          (cd dist && sha256sum "${ARCHIVE}" > SHA256SUMS)
+          zip -r dist/module.zip . \
+            -x '.git/*' -x '.github/*' -x 'dist/*' -x '.terraform/*' -x '*.tfstate*'
 
-      - name: Sign SHA256SUMS with Cosign (keyless OIDC)
-        run: |
-          cosign sign-blob --yes \
-            --bundle dist/SHA256SUMS.sigstore.json \
-            dist/SHA256SUMS
+          DIGEST=$(cd dist && oras push "${OCI_REF}:${VERSION}" \
+            --artifact-type application/vnd.opentofu.modulepkg \
+            module.zip:archive/zip \
+            --format go-template --template '{{.digest}}')
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
 
-      - name: Optional GPG sign SHA256SUMS (if GPG_PRIVATE_KEY secret is set)
-        if: ${{ secrets.GPG_PRIVATE_KEY != '' }}
-        env:
-          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
-          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+      - name: Sign OCI module digest with Cosign (keyless OIDC)
+        if: steps.ver.outputs.changed == 'true'
         run: |
-          echo "$GPG_PRIVATE_KEY" | gpg --batch --import
-          echo "$GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback \
-            --passphrase-fd 0 --armor --detach-sign -o dist/SHA256SUMS.sig dist/SHA256SUMS
+          cosign sign --yes \
+            "${{ steps.oci.outputs.oci_ref }}@${{ steps.oci.outputs.digest }}"
 
       - name: Attest build provenance (SLSA)
-        uses: actions/attest-build-provenance@v2
+        if: steps.ver.outputs.changed == 'true'
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
-          subject-path: |
-            dist/${{ steps.pkg.outputs.archive }}
-            dist/SHA256SUMS
+          subject-name: ${{ steps.oci.outputs.oci_ref }}
+          subject-digest: ${{ steps.oci.outputs.digest }}
+          push-to-registry: true
 
-      - name: Create GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Tag commit with new version (using GITHUB_TOKEN, no PAT)
+        if: steps.ver.outputs.changed == 'true'
         run: |
-          gh release create "${{ steps.pkg.outputs.version }}" \
-            dist/${{ steps.pkg.outputs.archive }} \
-            dist/SHA256SUMS \
-            dist/SHA256SUMS.sigstore.json \
-            $( [ -f dist/SHA256SUMS.sig ] && echo dist/SHA256SUMS.sig ) \
-            --title "${{ steps.pkg.outputs.version }}" \
-            --generate-notes
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag "${{ steps.ver.outputs.version_tag }}"
+          git push origin "${{ steps.ver.outputs.version_tag }}"
